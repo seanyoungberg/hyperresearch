@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Protocol, runtime_checkable
@@ -119,18 +120,27 @@ class WebResult:
         # NOTE: do NOT match the bare word "cloudflare" — it appears in the
         # body of every legitimate cloudflare.com / developers.cloudflare.com /
         # blog.cloudflare.com page and would false-positive the entire domain
-        # as a bot-challenge. The phrases below only appear on actual CF
-        # interstitial / challenge pages ("Attention Required! | Cloudflare",
-        # "Just a moment...", "Checking your browser", "Ray ID: ...").
-        cf_signals = (
-            "just a moment", "checking your browser", "ray id",
-            "please wait while we verify", "unusual activity", "captcha",
-            "recaptcha", "verify you are human", "verify you are not a robot",
-            "please complete the security check", "access denied",
-            "enable javascript and cookies", "browser check",
-            "ddos protection", "attention required",
+        # as a bot-challenge.
+        #
+        # Challenge phrasing ("Just a moment...", "Checking your browser",
+        # "Attention Required!") only appears on an interstitial, so it counts
+        # anywhere in the title or the sample. Words that real pages are about
+        # ("Ray ID", "CAPTCHA", "access denied") do not count by themselves:
+        # Cloudflare's own Ray ID reference, Turnstile docs and Error 1020
+        # page are short pages full of them and were rejected as bot pages.
+        # What a real block page has and a docs page does not is a Ray ID
+        # value ("Ray ID: 8f2a1b3c4d5e6f70").
+        challenge_signals = (
+            "just a moment", "checking your browser",
+            "please wait while we verify", "verify you are human",
+            "verify you are not a robot", "please complete the security check",
+            "enable javascript and cookies", "ddos protection",
+            "attention required", "unusual activity",
+            "complete the captcha", "solve the captcha", "captcha to continue",
         )
-        if any(s in title_lower or s in content_lower for s in cf_signals + tuple(gates.extra_junk_signals)):
+        if any(s in title_lower or s in content_lower for s in challenge_signals + tuple(gates.extra_junk_signals)) or re.search(
+            r"ray id:?\s*[0-9a-f]{12,}", content_lower
+        ):
             return f"Bot detection page: {self.title}"
 
         # Error pages

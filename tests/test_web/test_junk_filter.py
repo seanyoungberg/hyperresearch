@@ -47,3 +47,41 @@ def test_attention_required_title_still_junk():
     reason = _result("Attention Required! | Cloudflare", body).looks_like_junk()
     assert reason is not None
     assert "Bot detection" in reason
+
+
+def test_docs_about_ray_id_and_captcha_are_not_junk():
+    """Cloudflare's own Ray ID reference, Turnstile docs and Error 1020 page are
+    short pages about those words. They were rejected as bot pages (seen
+    2026-12-12 on developers.cloudflare.com); the words alone do not count."""
+    ray = (
+        "A Cloudflare Ray ID is an identifier given to every request that goes "
+        "through Cloudflare. Ray IDs are particularly useful when evaluating "
+        "Security Events for patterns or false positives. Look up the Ray ID in "
+        "the cf-ray response header or in your logs. " * 3
+    )
+    assert _result("Cloudflare Ray ID · Cloudflare Fundamentals docs", ray).looks_like_junk() is None
+    turnstile = (
+        "Turnstile is Cloudflare's smart CAPTCHA alternative. It can be embedded "
+        "into any website without sending traffic through Cloudflare and works "
+        "without showing visitors a CAPTCHA. Migrate from reCAPTCHA in minutes. " * 3
+    )
+    assert _result("Cloudflare Turnstile · Cloudflare Turnstile docs", turnstile).looks_like_junk() is None
+    e1020 = (
+        "Error 1020: Access denied. A client or browser is blocked by a Cloudflare "
+        "customer's firewall rule. Provide the website owner with a screenshot of "
+        "the 1020 error message you received, including the Ray ID shown on it. " * 3
+    )
+    assert _result("Error 1020: Access denied · Cloudflare Support docs", e1020).looks_like_junk() is None
+
+
+def test_block_page_with_a_ray_id_value_is_still_junk():
+    """A real block page carries a Ray ID value, which a docs page does not."""
+    body = (
+        "Access denied. Error code 1020. You do not have access to example.com. "
+        "The site owner may have set restrictions that prevent you from accessing "
+        "the site. Ray ID: 8f2a1b3c4d5e6f70. Performance and security by the "
+        "network. Please contact the site owner for access or try loading the page again. "
+        "Your IP address was recorded with this request for the site owner to review."
+    )
+    reason = _result("Access denied | example.com", body).looks_like_junk()
+    assert reason is not None and "Bot detection" in reason
