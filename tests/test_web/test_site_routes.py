@@ -165,14 +165,70 @@ def test_get_provider_wraps_unless_disabled(monkeypatch):
 def test_search_reddit_ranks_across_subreddits_and_rejects_bad_names():
     pages = {"subreddit=ClaudeCode": {"data": [{"id": "a1", "subreddit": "ClaudeCode", "title": "low", "score": 3, "num_comments": 0}]},
              "subreddit=codex": {"data": [{"id": "b2", "subreddit": "codex", "title": "high", "score": 50, "num_comments": 40}]}}
-    hits, errors = sr.search_reddit("haiku", ["ClaudeCode", "codex"], after="2026-10-04", get_json=fake_json(pages))
-    assert errors == []
+    hits, errors, notes = sr.search_reddit("haiku", ["ClaudeCode", "codex"], after="2026-10-04", get_json=fake_json(pages))
+    assert errors == [] and notes == []
     assert [h["title"] for h in hits] == ["high", "low"]
     assert hits[0]["url"] == "https://www.reddit.com/r/codex/comments/b2/"
     with pytest.raises(ValueError):
         sr.search_reddit("x", ["bad/name"], get_json=fake_json(pages))
     with pytest.raises(ValueError):
         sr.search_reddit("x", ["codex"], after="last week", get_json=fake_json(pages))
+
+
+def _refusing_search(listing):
+    """The archive as seen on 2026-12-16: every word search is refused, date listings answer."""
+    seen = []
+
+    def get(url):
+        seen.append(url)
+        if "query=" in url or "title=" in url:
+            raise sr.RouteError("HTTP 422 from arctic-shift.photon-reddit.com")
+        return listing(url)
+    return get, seen
+
+
+def test_search_reddit_falls_back_to_listing_by_date_and_matches_here():
+    from urllib.parse import parse_qs, urlparse
+
+    after = sr._epoch("2026-10-01")
+    newest = sr._epoch("2026-12-01")
+    # 250 posts, one every 6 hours back from 2026-12-01; every 40th mentions the words.
+    posts = [{"id": f"p{i}", "subreddit": "truenas", "title": f"post {i}", "score": i, "num_comments": 0,
+              "created_utc": newest - i * 21600,
+              "selftext": "the Scrub never ends on my pool" if i % 40 == 0 else "nothing"} for i in range(250)]
+
+    def listing(url):
+        q = parse_qs(urlparse(url).query)
+        lo, hi = int(q["after"][0]), int(q["before"][0])
+        page = [p for p in posts if lo <= p["created_utc"] < hi]
+        return {"data": sorted(page, key=lambda p: -p["created_utc"])[:100]}
+
+    get, seen = _refusing_search(listing)
+    hits, errors, notes = sr.search_reddit("scrub pool", ["truenas"], after="2026-10-01", before="2026-12-02",
+                                           limit=50, get_json=get)
+    want = {f"p{i}" for i in range(0, 250, 40) if newest - i * 21600 >= after}
+    assert {h["url"].split("/")[-2] for h in hits} == want
+    assert all(h["matched"] == "listing" for h in hits)
+    assert errors == []  # the listing reached the start of the window
+    assert "refused search" in notes[0] and "'scrub pool'" in notes[0]
+    listings = [u for u in seen if "query=" not in u and "title=" not in u]
+    assert all("before=" in u and "after=" in u for u in listings)  # never open-ended
+
+
+def test_search_reddit_names_the_dates_a_refused_listing_left_out():
+    def listing(url):
+        raise sr.RouteError("HTTP 422 from arctic-shift.photon-reddit.com")
+
+    get, _ = _refusing_search(listing)
+    hits, errors, notes = sr.search_reddit("scrub", ["truenas"], after="2026-10-01", before="2026-12-01", get_json=get)
+    assert hits == [] and notes
+    assert errors[0]["partial"] is True and "before 2026-12-01" in errors[0]["error"]
+
+
+def test_search_reddit_without_words_reports_the_refusal():
+    get, _ = _refusing_search(lambda url: {"data": []})
+    hits, errors, notes = sr.search_reddit("!!", ["truenas"], get_json=get)
+    assert hits == [] and notes == [] and "422" in errors[0]["error"]
 
 
 def test_search_hn_builds_window_and_links():
@@ -211,6 +267,8 @@ def test_search_reddit_falls_back_to_titles_then_reports_the_subreddit():
             return {"data": [{"id": "c3", "subreddit": "ClaudeAI", "title": "by title", "score": 9, "num_comments": 1}]}
         raise sr.RouteError("down")
 
-    hits, errors = sr.search_reddit("haiku", ["ClaudeAI", "codex"], get_json=get)
+    hits, errors, notes = sr.search_reddit("haiku", ["ClaudeAI", "codex"], get_json=get)
     assert [h["matched"] for h in hits] == ["title"]
-    assert errors == [{"subreddit": "codex", "error": "down"}]
+    # codex: both searches and then the date listing fail, so nothing was scanned and it says so.
+    assert [e["subreddit"] for e in errors] == ["codex"] and errors[0]["partial"] is True
+    assert "listing refused (down)" in errors[0]["error"] and notes[0].startswith("r/codex:")

@@ -16,18 +16,23 @@ from hyperresearch.models.output import error, success
 app = typer.Typer()
 
 
-def _emit(hits: list[dict], json_output: bool, errors: list[dict] | None = None) -> None:
+def _emit(hits: list[dict], json_output: bool, errors: list[dict] | None = None,
+          notes: list[str] | None = None) -> None:
     if json_output:
         env = success(hits, count=len(hits))
         payload = env.model_dump() if hasattr(env, "model_dump") else dict(env)
         payload["errors"] = errors or []
+        payload["notes"] = notes or []
         import json as _json
         import sys as _sys
 
         _sys.stdout.write(_json.dumps(payload, ensure_ascii=False, default=str) + "\n")
         return
+    for n in notes or []:
+        console.print(f"[cyan]Fallback:[/] {n}")
     for e in errors or []:
-        console.print(f"[yellow]Not searched:[/] r/{e['subreddit']}: {e['error']}")
+        label = "Partly searched" if e.get("partial") else "Not searched"
+        console.print(f"[yellow]{label}:[/] r/{e['subreddit']}: {e['error']}")
     for h in hits:
         console.print(f"[bold]{h['score']}[/] pts · {h['comments']} comments · {h['where']} · {h['date']}  {h['title']}\n  {h['url']}")
 
@@ -53,10 +58,10 @@ def social_reddit(
     from hyperresearch.web.site_routes import search_reddit
 
     try:
-        hits, errors = search_reddit(query, subreddit, after=after, before=before, limit=limit)
-        if errors and not hits:
+        hits, errors, notes = search_reddit(query, subreddit, after=after, before=before, limit=limit)
+        if errors and not hits and not notes:
             raise RuntimeError("; ".join(f"r/{e['subreddit']}: {e['error']}" for e in errors))
-        _emit(hits, json_output, errors)
+        _emit(hits, json_output, errors, notes)
     except Exception as e:
         _fail(e, json_output)
 

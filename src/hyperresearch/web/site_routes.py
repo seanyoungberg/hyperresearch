@@ -22,10 +22,9 @@ import json
 import re
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from urllib.parse import parse_qs, quote, urlparse
-
-from dataclasses import dataclass
 
 from hyperresearch.web.base import DEFAULT_GATES, WebResult
 from hyperresearch.web.safe_http import safe_get
@@ -69,7 +68,7 @@ def _get_json(url: str, *, tries: int = 3) -> object:
                         headers={"Accept": "application/json"})
         if resp.status_code in (422, 429) and attempt < tries - 1:
             wait = resp.headers.get("x-ratelimit-reset", "")
-            time.sleep(min(int(wait) if wait.isdigit() else 5, 30) + 1)
+            time.sleep(min(int(wait) if wait.isdigit() else 5, 60) + 1)  # the archive's window is a minute
             continue
         if resp.status_code != 200:
             raise RouteError(f"HTTP {resp.status_code} from {urlparse(url).netloc}")
@@ -398,41 +397,106 @@ def _day(s: str | None) -> str | None:
     return s
 
 
+LISTING_DAYS = 30        # a listing window; open-ended listings are refused more often
+LISTING_MAX_PAGES = 20   # at most 2,000 posts scanned per subreddit when search is refused
+_REDDIT_FIELDS = "id,title,score,num_comments,created_utc,author,subreddit"
+
+
+def _epoch(day: str) -> int:
+    return int(datetime.fromisoformat(day).replace(tzinfo=UTC).timestamp())
+
+
+def _reddit_hit(p: dict, matched: str) -> dict:
+    return {"url": f"https://www.reddit.com/r/{p.get('subreddit')}/comments/{p.get('id')}/",
+            "title": p.get("title"), "score": p.get("score"), "comments": p.get("num_comments"),
+            "date": _iso(p.get("created_utc")), "where": f"r/{p.get('subreddit')}", "author": p.get("author"),
+            "matched": matched}
+
+
+def _list_and_match(sub: str, terms: list[str], after: int | None, before: int | None,
+                    get_json: GetJSON) -> tuple[list[dict], dict | None]:
+    """Page through ``sub`` newest first in bounded date windows and keep posts whose
+    title or text holds every term. Returns the matches and, when the scan stopped
+    short of ``after``, the dates it did not cover."""
+    cursor = before or int(time.time())
+    hits: list[dict] = []
+    for _ in range(LISTING_MAX_PAGES):
+        if after is not None and cursor <= after:
+            return hits, None
+        start = cursor - LISTING_DAYS * 86400
+        if after is not None:
+            start = max(start, after)
+        url = (f"{ARCTIC}/posts/search?subreddit={sub}&after={start}&before={cursor}&limit=100&sort=desc"
+               f"&fields={_REDDIT_FIELDS},selftext")
+        try:
+            posts = (get_json(url) or {}).get("data") or []  # type: ignore[union-attr]
+        except RouteError as exc:
+            return hits, {"subreddit": sub, "partial": True, "error": f"listing refused ({exc}); "
+                          f"posts before {_iso(cursor)[:10]} were not scanned"}
+        for p in posts:
+            text = f"{p.get('title') or ''}\n{p.get('selftext') or ''}".lower()
+            if all(t in text for t in terms):
+                hits.append(_reddit_hit(p, "listing"))
+        cursor = min(int(p.get("created_utc") or cursor) for p in posts) if len(posts) == 100 else start
+    if after is not None and cursor <= after:
+        return hits, None
+    return hits, {"subreddit": sub, "partial": True,
+                  "error": f"stopped after {LISTING_MAX_PAGES} listing pages; posts before {_iso(cursor)[:10]} were not scanned"}
+
+
 def search_reddit(query: str, subreddits: list[str], *, after: str | None = None, before: str | None = None,
-                  limit: int = 25, get_json: GetJSON = _get_json) -> tuple[list[dict], list[dict]]:
-    """Posts in the named subreddits matching ``query``, best first, and the subreddits that failed.
+                  limit: int = 25, get_json: GetJSON | None = None) -> tuple[list[dict], list[dict], list[str]]:
+    """Posts in the named subreddits matching ``query``, best first, what failed, and how each was searched.
 
     Arctic Shift searches text only within a subreddit (or an author), so a
-    sweep names the subreddits that carry the topic. A full-text search of a big
-    subreddit can time out on the archive's side; that subreddit is retried on
-    titles only, and if that fails too it is reported, never silently empty.
+    sweep names the subreddits that carry the topic. The archive refuses a
+    costly search with 422 "Timeout. Maybe slow down a bit", sometimes for every
+    search of a big subreddit (r/truenas, 2026-12-16), while listing the same
+    subreddit by date window still works. So: full text, then titles, each tried
+    once; if both are refused, list by date and match the words here. A date
+    range the listing could not cover is reported in ``errors`` with
+    ``partial: True``, so a partial search never looks complete.
     """
     for sub in subreddits:
         if not re.fullmatch(r"\w{2,21}", sub):
             raise ValueError(f"not a subreddit name: {sub!r}")
-    window = "".join(f"&{k}={v}" for k, v in (("after", _day(after)), ("before", _day(before))) if v)
+    after, before = _day(after), _day(before)
+    window = "".join(f"&{k}={v}" for k, v in (("after", after), ("before", before)) if v)
+    if get_json is None:
+        get_json = _get_json
+        search_once: GetJSON = lambda url: _get_json(url, tries=1)  # noqa: E731 - a refusal goes to the listing
+    else:
+        search_once = get_json
+    terms = [t.lower() for t in re.findall(r"\w+", query)]
     hits: list[dict] = []
     errors: list[dict] = []
+    notes: list[str] = []
     for sub in subreddits:
         posts = None
+        refused = []
         for field_name in ("query", "title"):
             url = (f"{ARCTIC}/posts/search?subreddit={sub}&{field_name}={quote(query)}&limit=100&sort=desc{window}"
-                   "&fields=id,title,score,num_comments,created_utc,author,subreddit")
+                   f"&fields={_REDDIT_FIELDS}")
             try:
-                posts = (get_json(url) or {}).get("data") or []  # type: ignore[union-attr]
+                posts = (search_once(url) or {}).get("data") or []  # type: ignore[union-attr]
                 break
             except RouteError as exc:
-                last = str(exc)
-        if posts is None:
-            errors.append({"subreddit": sub, "error": last})
+                refused.append(str(exc))
+        if posts is not None:
+            hits.extend(_reddit_hit(p, field_name) for p in posts)
             continue
-        for p in posts:
-            hits.append({"url": f"https://www.reddit.com/r/{p.get('subreddit')}/comments/{p.get('id')}/",
-                         "title": p.get("title"), "score": p.get("score"), "comments": p.get("num_comments"),
-                         "date": _iso(p.get("created_utc")), "where": f"r/{p.get('subreddit')}", "author": p.get("author"),
-                         "matched": field_name})
+        if not terms:
+            errors.append({"subreddit": sub, "error": refused[-1]})
+            continue
+        found, gap = _list_and_match(sub, terms, _epoch(after) if after else None,
+                                     _epoch(before) if before else None, get_json)
+        hits.extend(found)
+        notes.append(f"r/{sub}: the archive refused search ({refused[-1]}); listed posts by date "
+                     f"and matched {' '.join(terms)!r} in titles and text here")
+        if gap:
+            errors.append(gap)
     hits.sort(key=lambda h: -((h["score"] or 0) + 2 * (h["comments"] or 0)))
-    return hits[:limit], errors
+    return hits[:limit], errors, notes
 
 
 def search_hn(query: str, *, after: str | None = None, before: str | None = None, limit: int = 25,
